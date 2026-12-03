@@ -411,7 +411,7 @@ mod tests {
 
     /// A server for `localhost`, and a client that trusts it.
     fn configs(half_rtt: bool) -> (Arc<ServerConfig>, Arc<rustls::ClientConfig>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
         let chain: Vec<_> = identity
             .certificate_chain()

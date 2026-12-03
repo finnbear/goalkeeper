@@ -370,7 +370,7 @@ where
     F: FnOnce(SocketAddr, rustls::RootCertStore, ArcGoalkeeper) -> Fut,
     Fut: Future<Output = T>,
 {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (mut server_config, roots) = identity();
     if preset {
         server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

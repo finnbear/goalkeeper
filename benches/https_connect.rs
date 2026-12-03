@@ -331,7 +331,7 @@ fn stand_down_the_limiter() {
 }
 
 fn main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     stand_down_the_limiter();
     let (server_config, roots) = identity();
     let server_config = Arc::new(server_config);

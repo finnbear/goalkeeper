@@ -334,7 +334,7 @@ async fn web_transport(port: u16, polite: bool, stop: Arc<AtomicBool>) {
 
 #[test]
 fn every_ledger_drains_once_the_clients_have_gone() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (server_config, roots) = identity();
     let owner = OwnedGoalkeeper::new();
     let gk = owner.handle();
