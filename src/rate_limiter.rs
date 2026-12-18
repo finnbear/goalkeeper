@@ -16,11 +16,13 @@ pub struct RateLimiter {
 pub type Units = u32;
 
 /// The state of a rate limiter.
+///
+/// What is owed, and nothing else: [`Self::until`] runs ahead of now by what has
+/// been spent and not yet paid back at the steady rate. The burst is simply how
+/// far ahead it may run.
 pub struct RateLimiterState {
     /// At this time, the limit is effectively brand new.
     pub(crate) until: Instant,
-    /// How much of [RateLimiterProps::burst] has been used.
-    pub(crate) burst_used: Units,
 }
 
 impl Debug for RateLimiterState {
@@ -33,7 +35,6 @@ impl Debug for RateLimiterState {
                     .saturating_duration_since(Instant::now())
                     .as_secs_f32(),
             )
-            .field("burst_used", &self.burst_used)
             .finish()
     }
 }
@@ -77,6 +78,19 @@ impl RateLimiterState {
     }
 
     /// Like [`Self::should_limit_rate_with_usage`] but more efficient if you already know the current time.
+    ///
+    /// A token bucket: refused only while what is owed, with `usage` added,
+    /// would be more than one unit beyond the burst — the first unit being
+    /// the steady rate's own. When nothing is owed, it is allowed whatever the
+    /// `usage`.
+    ///
+    /// The burst refills as what is owed is paid back. It used to refill only
+    /// once *all* of it had been, counting every unit spent since then against
+    /// the burst. So a source paced just under the steady rate, which never
+    /// quite pays everything back, ran through the burst in time and was then
+    /// refused outright until it went quiet. Same steady rate and same burst
+    /// as before: a source at rest may still spend at most a burst and one at
+    /// once, and nothing sustains more than the steady rate.
     #[inline]
     pub fn should_limit_rate_with_now_and_usage(
         &mut self,
@@ -88,25 +102,19 @@ impl RateLimiterState {
             return false;
         }
 
-        let ok = if now > self.until {
-            self.burst_used = 0;
-            true
-        } else if self.burst_used.saturating_add(usage) <= props.burst {
-            self.burst_used = self.burst_used.saturating_add(usage);
-            true
-        } else {
-            false
-        };
-
-        if ok
-            && let Some(instant) = self
-                .until
-                .checked_add(props.rate_limit.saturating_mul(usage))
-        {
-            self.until = instant.max(now);
+        let owed = self.owed(props, now);
+        if owed > 0 && owed.saturating_add(usage) > props.burst.saturating_add(1) {
+            return true;
         }
 
-        !ok
+        if let Some(until) = self
+            .until
+            .max(now)
+            .checked_add(props.rate_limit.saturating_mul(usage))
+        {
+            self.until = until;
+        }
+        false
     }
 
     /// Adds `usage` to what is owed at `now`, after [`Self::should_limit_spend`]
@@ -152,16 +160,11 @@ impl RateLimiterState {
         now <= self.until
     }
 
-    /// Like [`Self::should_limit_rate_with_now_and_usage`], but the burst
-    /// refills as what is owed is paid back, rather than all at once when all
-    /// of it has been: refused only while more than a burst's worth is owed.
-    /// Leaves `burst_used` alone; what is owed is all it reads.
+    /// Like [`Self::should_limit_rate_with_now_and_usage`], but refused only
+    /// while more than a burst's worth is owed *before* `usage` is added.
     ///
     /// For bandwidth, where a source paced at its steady rate must be able to
-    /// keep that up indefinitely. Under the other, every unit spent while
-    /// anything is owed comes out of the burst, so a source that has spent
-    /// some of it and carries on at its steady rate, which never pays any of
-    /// it back, runs out and is refused regardless.
+    /// keep that up indefinitely.
     ///
     /// Only what is owed before `usage` is weighed, so a single spend larger
     /// than the burst is not refused for its size, as the other does not
@@ -218,7 +221,6 @@ impl Default for RateLimiterState {
     fn default() -> Self {
         Self {
             until: Instant::now(),
-            burst_used: 0,
         }
     }
 }
@@ -327,7 +329,10 @@ mod test {
             }
             assert!(total_ok >= burst);
             if rate > rate_limit {
-                assert_eq!(rate_limiter.state.burst_used, 0, "{rate} {rate_limit}");
+                assert!(
+                    rate_limiter.state.owed(&rate_limiter.props, now) <= 1,
+                    "{rate} {rate_limit}"
+                );
             }
         }
     }
@@ -338,32 +343,68 @@ mod test {
 
         for _ in 0..10 {
             assert!(!rate_limiter.should_limit_rate());
-            assert_eq!(rate_limiter.state.burst_used, 0);
             std::thread::sleep(Duration::from_millis(15));
         }
     }
 
     #[test]
     fn limit_exceeded() {
-        let mut rate_limiter = RateLimiter::new(Duration::from_millis(10), 3);
+        let rate_limit = Duration::from_millis(10);
+        let mut rate_limiter = RateLimiter::new(rate_limit, 3);
+        let now = rate_limiter.state.until + Duration::from_millis(5);
 
-        std::thread::sleep(Duration::from_millis(5));
+        // The steady rate's own unit, then the burst.
+        for _ in 0..4 {
+            assert!(!rate_limiter.should_limit_rate_with_now(now));
+        }
+        assert!(rate_limiter.should_limit_rate_with_now(now));
 
-        assert!(!rate_limiter.should_limit_rate());
-        assert_eq!(rate_limiter.state.burst_used, 0);
-        assert!(!rate_limiter.should_limit_rate());
-        assert_eq!(rate_limiter.state.burst_used, 1);
-        assert!(!rate_limiter.should_limit_rate());
-        assert_eq!(rate_limiter.state.burst_used, 2);
-        assert!(!rate_limiter.should_limit_rate());
-        assert_eq!(rate_limiter.state.burst_used, 3);
-        assert!(rate_limiter.should_limit_rate());
-        assert_eq!(rate_limiter.state.burst_used, 3);
+        // Paid back one unit: one more, and no more than that.
+        let now = now + rate_limit;
+        assert!(!rate_limiter.should_limit_rate_with_now(now));
+        assert!(rate_limiter.should_limit_rate_with_now(now));
 
-        std::thread::sleep(Duration::from_millis(50));
+        // Paid back altogether: the whole burst again.
+        let now = now + rate_limit * 10;
+        for _ in 0..4 {
+            assert!(!rate_limiter.should_limit_rate_with_now(now));
+        }
+    }
 
-        assert!(!rate_limiter.should_limit_rate());
-        assert_eq!(rate_limiter.state.burst_used, 0);
+    /// A source that spent some of its burst and then carries on just under
+    /// the steady rate is never refused: what it owes only shrinks. Counting
+    /// every unit spent while anything was owed against the burst, as this
+    /// used to, refused it a few units later and kept refusing it until it
+    /// paid everything back.
+    #[test]
+    fn just_under_the_rate_after_a_burst() {
+        let rate_limit = Duration::from_millis(30);
+        let mut rate_limiter = RateLimiter::new(rate_limit, 10);
+        let mut now = rate_limiter.state.until + Duration::from_secs(1);
+        for _ in 0..6 {
+            assert!(!rate_limiter.should_limit_rate_with_now(now));
+        }
+        for n in 0..1000 {
+            now += Duration::from_millis(31);
+            assert!(!rate_limiter.should_limit_rate_with_now(now), "{n}");
+        }
+    }
+
+    /// Nothing sustains more than the steady rate, however it is spaced.
+    #[test]
+    fn over_the_rate_is_held_to_it() {
+        let rate_limit = Duration::from_millis(30);
+        let mut rate_limiter = RateLimiter::new(rate_limit, 10);
+        let mut now = rate_limiter.state.until + Duration::from_secs(1);
+        let start = now;
+        let mut allowed = 0u32;
+        for _ in 0..10_000 {
+            now += Duration::from_millis(15);
+            allowed += u32::from(!rate_limiter.should_limit_rate_with_now(now));
+        }
+        let steady = ((now - start).as_millis() / rate_limit.as_millis()) as u32;
+        assert!(allowed <= steady + 11, "{allowed} > {steady} + burst");
+        assert!(allowed + 1 >= steady, "{allowed} < {steady}");
     }
 
     #[test]

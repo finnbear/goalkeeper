@@ -609,14 +609,8 @@ impl Usage {
 
     fn new(now: Instant) -> Self {
         Self {
-            bandwidth: std::array::from_fn(|_| RateLimiterState {
-                until: now,
-                burst_used: 0,
-            }),
-            custom: RateLimiterState {
-                until: now,
-                burst_used: 0,
-            },
+            bandwidth: std::array::from_fn(|_| RateLimiterState { until: now }),
+            custom: RateLimiterState { until: now },
             first: now,
             connections: 0,
             borrowed: 0,
