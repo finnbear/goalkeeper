@@ -76,6 +76,9 @@ pub(crate) struct Config {
     pub floor: f32,
     /// How long a ration lasts. Shorter reacts faster and parks for less time;
     /// longer tolerates burstier traffic.
+    ///
+    /// Never below [`MIN_WINDOW`], which `Goalkeeper::set_bandwidth_window`
+    /// sees to, so nothing dividing by it need check.
     pub window: Duration,
     /// How long a connection may spend over its ration, while being throttled,
     /// before it is destroyed rather than merely slowed.
@@ -104,11 +107,23 @@ impl Default for Config {
     }
 }
 
+/// The shortest bandwidth window there is.
+///
+/// A window carries `limit * window` bytes, so one of nothing would carry
+/// nothing; and much under a millisecond, the ledger would roll on nearly every
+/// call and no budget would amount to a segment.
+pub const MIN_WINDOW: Duration = Duration::from_millis(1);
+
+/// The ledger's first window, which `Goalkeeper::bandwidth_epoch` reports
+/// until the ledger rolls and publishes the next.
+///
+/// The same in both from the start: a paced write that spent its budget in the
+/// first window, told by the ledger that the window it was rated in had already
+/// ended, woke itself at once, every time, until it really had.
+pub(crate) const FIRST_EPOCH: u64 = 1;
+
 /// How many windows fit in `span`, at least one.
 fn windows_in(span: Duration, window: Duration) -> u32 {
-    if window.is_zero() {
-        return 1;
-    }
     (span.as_nanos() / window.as_nanos()).max(1) as u32
 }
 
@@ -140,7 +155,7 @@ pub(crate) fn record<P: ProvideGoalkeeper>(conn: &Conn<P>, dir: Direction, bytes
 /// [`Conn`], such as its own destructor settling what it never reported.
 #[allow(dead_code, reason = "settling without a Conn, kept beside settle_raw")]
 pub(crate) fn record_raw(gk: &Goalkeeper, level: u8, ip: IpAddr, dir: Direction, bytes: u64) {
-    let now = Instant::now();
+    let now = crate::clock::now();
     gk.limiter.with_process(|limiter, ledger, _| {
         let config = ledger.config;
         ledger.roll(gk, now, &config);
@@ -164,14 +179,15 @@ pub(crate) fn record_raw(gk: &Goalkeeper, level: u8, ip: IpAddr, dir: Direction,
 /// such guarantee, and with every connection parked on one, nothing would roll
 /// the window and the process would wedge.
 ///
-/// The executor calls this once per window. Rolling before the window is up
-/// does nothing.
-pub(crate) fn tick_of(gk: &Goalkeeper) {
-    let now = Instant::now();
+/// The executor calls this as each window ends. Rolling before the window is up
+/// does nothing. Returns when the current one ends.
+pub(crate) fn tick_of(gk: &Goalkeeper) -> Instant {
+    let now = crate::clock::now();
     gk.limiter.with_process(|_, ledger, _| {
         let config = ledger.config;
         ledger.roll(gk, now, &config);
-    });
+        ledger.started.unwrap_or(now) + config.window
+    })
 }
 
 /// Bytes the whole process may move in `dir` in one window.
@@ -214,8 +230,17 @@ impl Grant {
 /// `moved` is what went over the wire, against what [`lease`] charged in
 /// advance. The difference is refunded, so the ledger converges on the truth
 /// rather than on the guess.
-pub(crate) fn settle_raw(gk: &Goalkeeper, grant: Grant, ip: IpAddr, dir: Direction, moved: u64) {
-    let now = Instant::now();
+///
+/// Returns the window the bytes were counted in, and what the level may still
+/// move in it.
+pub(crate) fn settle_raw(
+    gk: &Goalkeeper,
+    grant: Grant,
+    ip: IpAddr,
+    dir: Direction,
+    moved: u64,
+) -> (u64, u64) {
+    let now = crate::clock::now();
     gk.limiter.with_process(|limiter, ledger, _| {
         let config = ledger.config;
         ledger.roll(gk, now, &config);
@@ -241,7 +266,9 @@ pub(crate) fn settle_raw(gk: &Goalkeeper, grant: Grant, ip: IpAddr, dir: Directi
 
         // Likewise the per-address ration, which does its own forward charging.
         limiter.record_bandwidth(ip, dir, moved.min(u32::MAX as u64) as u32, now);
-    });
+
+        (ledger.epoch, ledger.remaining(grant.level, dir, &config))
+    })
 }
 
 /// Smallest lease worth the lock it costs to take.
@@ -268,7 +295,7 @@ pub(crate) fn lease<P: ProvideGoalkeeper>(
     cx: &mut Context<'_>,
 ) -> Option<Grant> {
     let level = conn.priority().level();
-    let now = Instant::now();
+    let now = crate::clock::now();
 
     enum Outcome {
         Lease(Grant),
@@ -282,7 +309,13 @@ pub(crate) fn lease<P: ProvideGoalkeeper>(
         let over_ip = limiter.over_bandwidth(conn.ip(), dir, now);
         let config = ledger.config;
         ledger.roll(conn.provider(), now, &config);
-        let remaining = ledger.remaining(level, dir, &config);
+        let mut remaining = ledger.remaining(level, dir, &config);
+        // No more than its share of a window others are waiting on, or whoever
+        // is woken first takes all of it.
+        if dir == Direction::Tx {
+            let share = ledger.share(level, &config);
+            remaining = remaining.min(share.saturating_sub(conn.moved_in(ledger.epoch)));
+        }
 
         if !over_ip && remaining > 0 {
             if dir == Direction::Rx {
@@ -341,6 +374,10 @@ pub(crate) fn lease<P: ProvideGoalkeeper>(
             }
         }
 
+        // One whose address is over is not waiting on the level.
+        if dir == Direction::Tx && !over_ip {
+            ledger.wait(conn, &config);
+        }
         ledger.wakers.push(cx.waker().clone());
         Outcome::Throttle
     });
@@ -355,7 +392,7 @@ pub(crate) fn lease<P: ProvideGoalkeeper>(
     }
 }
 
-/// How long a ration lasts, for a caller pacing itself against one.
+/// How long a ration lasts, for a caller dividing one.
 pub(crate) fn window_of(gk: &Goalkeeper) -> Duration {
     gk.limiter.with_process(|_, ledger, _| ledger.config.window)
 }
@@ -383,47 +420,70 @@ pub(crate) fn epoch_of(gk: &Goalkeeper) -> u64 {
 ///
 /// For a caller that has spent what it allows itself per window and parks
 /// until the next, such as a kernel-paced write (see `Applied::configure_tx`).
+/// `held_back` is whether it was the level's ration that stopped it, rather
+/// than its address or its peer, and so whether it is to be given a share of
+/// the next.
 pub(crate) fn park_past<P: ProvideGoalkeeper>(
     conn: &Conn<P>,
     epoch: u64,
+    held_back: bool,
     cx: &mut Context<'_>,
 ) -> bool {
-    let now = Instant::now();
+    let now = crate::clock::now();
     conn.provider().limiter.with_process(|_, ledger, _| {
         let config = ledger.config;
         ledger.roll(conn.provider(), now, &config);
         if ledger.epoch != epoch {
             return false;
         }
+        if held_back {
+            ledger.wait(conn, &config);
+        }
         ledger.wakers.push(cx.waker().clone());
         true
     })
 }
 
-/// The rate the kernel should be told to hold this connection to: what
-/// [`ration`] leaves it, spread over a [`window`], floored so that being
-/// outranked slows a connection rather than stopping it.
-///
-/// Zero is not usable: `SO_MAX_PACING_RATE` reads it as unpaced, which would
-/// release a throttled connection rather than restrain it.
-pub(crate) fn paced_rate<P: ProvideGoalkeeper>(conn: &Conn<P>, dir: Direction) -> u64 {
-    paced_rate_in(conn, dir, window_of(conn.provider()))
+/// What a connection the kernel paces may do this window.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Pace {
+    /// How long the window is.
+    pub window: Duration,
+    /// The rate to hold it to.
+    pub rate: u64,
+    /// What its level may still move this window.
+    pub remaining: u64,
 }
 
-/// [`paced_rate`], for a caller that already has the [`window`].
-pub(crate) fn paced_rate_in<P: ProvideGoalkeeper>(
-    conn: &Conn<P>,
-    dir: Direction,
-    window: Duration,
-) -> u64 {
-    let window = window.as_secs_f64();
-    let remaining = ration(conn, dir);
-    let rate = if window > 0.0 {
-        (remaining as f64 / window) as u64
-    } else {
-        u64::MAX
-    };
-    rate.max(MIN_PACED_RATE)
+/// The rate the kernel should be told to hold this connection to, and what is
+/// left to move at it.
+///
+/// The rate is its share of the level's whole allowance: among those the last
+/// window left waiting, or all of it if there were none. Not of what is left of
+/// the window, which falls to nothing on every busy link: a connection that
+/// happened to write late would be told to crawl, and the kernel has already
+/// spaced its next segment by that rate when the next window raises it.
+///
+/// Floored so that being outranked slows a connection rather than stopping it.
+/// Zero is not usable: `SO_MAX_PACING_RATE` reads it as unpaced, which would
+/// release a throttled connection rather than restrain it.
+pub(crate) fn pace_of<P: ProvideGoalkeeper>(conn: &Conn<P>, dir: Direction) -> Pace {
+    let level = conn.priority().level();
+    let now = crate::clock::now();
+    conn.provider().limiter.with_process(|_, ledger, _| {
+        let config = ledger.config;
+        ledger.roll(conn.provider(), now, &config);
+        let share = match dir {
+            Direction::Tx => ledger.share(level, &config),
+            Direction::Rx => ledger.allowance(level, dir, &config),
+        };
+        let rate = (share as f64 / config.window.as_secs_f64()) as u64;
+        Pace {
+            window: config.window,
+            rate: rate.max(MIN_PACED_RATE),
+            remaining: ledger.remaining(level, dir, &config),
+        }
+    })
 }
 
 /// How fast `conn` may move bytes in `dir` by its address's allowance: a rate
@@ -433,7 +493,7 @@ pub(crate) fn paced_rate_in<P: ProvideGoalkeeper>(
 /// burst left, and settles on its steady rate as that runs out.
 ///
 /// For a connection the kernel paces, which never asks for a [`lease`] and
-/// so is never refused one. [`paced_rate`] is the level's ration, which is
+/// so is never refused one. [`pace_of`] is the level's ration, which is
 /// shared by every address at the level; this is the address's own, shared by
 /// its connections. A caller paces at the lesser.
 ///
@@ -446,7 +506,7 @@ pub(crate) fn address_rate<P: ProvideGoalkeeper>(
     window: Duration,
     epoch: u64,
 ) -> Option<PacedShare> {
-    let now = Instant::now();
+    let now = crate::clock::now();
     conn.provider()
         .limiter
         .with(|limiter| limiter.bandwidth_rate(conn.ip(), dir, window, epoch, now))
@@ -483,7 +543,7 @@ pub(crate) fn flight(ration: u64, window: Duration, rtt: Duration) -> u64 {
 /// window, which stalls in-flight data if it shrinks under it.
 pub(crate) fn allowance<P: ProvideGoalkeeper>(conn: &Conn<P>, dir: Direction) -> u64 {
     let level = conn.priority().level();
-    let now = Instant::now();
+    let now = crate::clock::now();
     conn.provider().limiter.with_process(|_, ledger, _| {
         let config = ledger.config;
         ledger.roll(conn.provider(), now, &config);
@@ -498,7 +558,7 @@ pub(crate) fn allowance<P: ProvideGoalkeeper>(conn: &Conn<P>, dir: Direction) ->
 /// [`crate::web_transport`] handing the number to QUIC's flow control.
 pub(crate) fn ration<P: ProvideGoalkeeper>(conn: &Conn<P>, dir: Direction) -> u64 {
     let level = conn.priority().level();
-    let now = Instant::now();
+    let now = crate::clock::now();
     conn.provider().limiter.with_process(|_, ledger, _| {
         let config = ledger.config;
         ledger.roll(conn.provider(), now, &config);
@@ -533,7 +593,7 @@ pub(crate) fn throttled<P: ProvideGoalkeeper>(
 /// subtracted rather than added and cannot double count.
 #[cfg(feature = "web_transport")]
 pub(crate) fn record_socket_total_of(gk: &Goalkeeper, dir: Direction, total: u64) {
-    let now = Instant::now();
+    let now = crate::clock::now();
     gk.limiter
         .with_process(|_, inner, _| inner.record_socket_total(gk, dir, total, now));
 }
@@ -630,14 +690,37 @@ pub(crate) struct Ledger {
     /// Woken when the ration refills. Bounded by the number of connections
     /// actually being throttled.
     wakers: Vec<Waker>,
+    /// Connections each level's egress ration has held back this window; and,
+    /// as the last ended, those and all that sent in it unheld: who there is
+    /// to share this one among. In [`WAITER`]s, since each is counted by how
+    /// much it wanted. See [`Self::share`].
+    waiting: [u64; Priority::LEVELS],
+    waited: [u64; Priority::LEVELS],
+    /// What those counted in `waiting` had moved by the time they were: the
+    /// rest of what the level moved, it moved for connections it did not hold
+    /// back. See [`Self::share`].
+    held_tx: [u64; Priority::LEVELS],
+    /// What each level moved in the last window, for whether a worse one has
+    /// lately been about. See [`Self::allowance`].
+    last_tx: [u64; Priority::LEVELS],
+    last_rx: [u64; Priority::LEVELS],
 }
+
+/// One connection held back wanting at least a whole share, in
+/// `Ledger::waiting`'s units.
+const WAITER: u64 = 1024;
+
+/// What fraction of a share (one over this) a connection held back must lately
+/// have had a use for to be counted as wanting all of one. See
+/// `Ledger::wait`.
+const WHOLE_FROM: u64 = 2;
 
 impl Default for Ledger {
     fn default() -> Self {
         Self {
             config: Config::default(),
             started: None,
-            epoch: 1,
+            epoch: FIRST_EPOCH,
             tx: [0; Priority::LEVELS],
             rx: [0; Priority::LEVELS],
             socket_tx: 0,
@@ -647,6 +730,11 @@ impl Default for Ledger {
             attributed_tx: 0,
             attributed_rx: 0,
             wakers: Vec::new(),
+            waiting: [0; Priority::LEVELS],
+            waited: [0; Priority::LEVELS],
+            held_tx: [0; Priority::LEVELS],
+            last_tx: [0; Priority::LEVELS],
+            last_rx: [0; Priority::LEVELS],
         }
     }
 }
@@ -723,7 +811,7 @@ impl Ledger {
         // stays on a fixed grid. Rolling to `now` would make every window
         // `window + δ` long while still carrying one window's budget, so the
         // configured limit would never be reached.
-        let window = config.window.max(Duration::from_nanos(1));
+        let window = config.window;
         let periods = now.saturating_duration_since(started).as_nanos() / window.as_nanos();
         self.started = Some(if periods > 64 {
             // Idle long enough that replaying the missed windows is pointless.
@@ -731,11 +819,41 @@ impl Ledger {
         } else {
             started + window * periods as u32
         });
-        self.epoch = self.epoch.wrapping_add(1).max(1);
+        // By as many windows as have ended, not one: whatever was last done in
+        // the window before this one was done in the window just ended, and
+        // only then (`Ledger::wait`, `Conn::moved_lately`, `Strikes::strike`).
+        // Advanced by one, a connection held back before five idle seconds
+        // was held back "in the last window", so counted whole in this one.
+        let periods = u64::try_from(periods).unwrap_or(u64::MAX);
+        self.epoch = self.epoch.wrapping_add(periods).max(1);
         // Published for [`epoch_of`], whose callers ask far too often to be
         // asking under this lock. Written here and nowhere else, so the two
         // cannot disagree about which window it is.
         gk.bandwidth_epoch.store(self.epoch, Ordering::Relaxed);
+        // What the window just ended carried, unless it was more than one
+        // window ago, when the ones since carried nothing.
+        let ended = periods == 1;
+        // What those not held back moved, in shares of the window that ended,
+        // so counted together as what each had a use for (see `share`). Taken
+        // while the counts and the share are still that window's own.
+        let unheld: [u64; Priority::LEVELS] = std::array::from_fn(|at| {
+            if !ended {
+                return 0;
+            }
+            let share = self.share(at as u8, config).max(1);
+            let moved = self.tx[at].saturating_sub(self.held_tx[at]);
+            (u128::from(moved) * u128::from(WAITER) / u128::from(share)) as u64
+        });
+        self.last_tx = if ended {
+            self.tx
+        } else {
+            [0; Priority::LEVELS]
+        };
+        self.last_rx = if ended {
+            self.rx
+        } else {
+            [0; Priority::LEVELS]
+        };
         self.tx = [0; Priority::LEVELS];
         self.rx = [0; Priority::LEVELS];
         self.attributed_tx = 0;
@@ -745,6 +863,11 @@ impl Ledger {
         // life over again, every window.
         self.wire_tx = 0;
         self.wire_rx = 0;
+        self.waited = std::mem::take(&mut self.waiting);
+        self.held_tx = [0; Priority::LEVELS];
+        for (waited, unheld) in self.waited.iter_mut().zip(unheld) {
+            *waited = waited.saturating_add(unheld);
+        }
         for waker in self.wakers.drain(..) {
             waker.wake();
         }
@@ -785,20 +908,28 @@ impl Ledger {
     /// did not reach, so being outranked costs a level almost everything but
     /// never quite everything.
     ///
-    /// A level short of the whole budget gets the floor as well, since nobody
-    /// worse is there to share it with. That keeps a lightly used link from
-    /// being capped at `1 - floor`.
+    /// A level with nobody worse about gets the floor as well, since there is
+    /// nobody to share it with. That keeps a lightly used link from being
+    /// capped at `1 - floor`.
     ///
-    /// Who shares is decided by who has sent this window, which is circular at
-    /// the start of one: everybody is permitted until somebody exceeds the
-    /// premium pool. Self-correcting, since the next window starts over.
+    /// And from the start of the window, not only once it has spent the
+    /// premium pool: a connection's pacing rate and its budget for a window are
+    /// set from its level's allowance as the window opens, so a floor that only
+    /// came later was never used, and a level alone on the link was paced to
+    /// `1 - floor` of it. "Nobody worse about" is nobody worse having sent this
+    /// window or the last; one that arrives mid-window, after an idle one, may
+    /// find the floor spent, and has its share of it from the next.
+    ///
+    /// Who shares the premium pool is decided by who has sent this window,
+    /// which is circular at the start of one: everybody is permitted until
+    /// somebody exceeds it. Self-correcting, since the next window starts over.
     fn allowance(&self, level: u8, dir: Direction, config: &Config) -> u64 {
         let budget = Self::budget(dir, config);
         let floor = (budget as f64 * config.floor.clamp(0.0, 1.0) as f64) as u64;
         let premium = budget.saturating_sub(floor);
-        let counts = match dir {
-            Direction::Tx => &self.tx,
-            Direction::Rx => &self.rx,
+        let (counts, last) = match dir {
+            Direction::Tx => (&self.tx, &self.last_tx),
+            Direction::Rx => (&self.rx, &self.last_rx),
         };
         let level = (level as usize).min(Priority::LEVELS - 1);
 
@@ -827,9 +958,10 @@ impl Ledger {
             .iter()
             .filter(|bytes| **bytes > 0)
             .count();
+        let worse_lately = (level + 1..Priority::LEVELS).any(|at| counts[at] > 0 || last[at] > 0);
         let from_floor = if level > boundary {
             floor / worse.max(1) as u64
-        } else if level == boundary && worse == 0 {
+        } else if (level == boundary && worse == 0) || !worse_lately {
             floor
         } else {
             0
@@ -846,6 +978,92 @@ impl Ledger {
         };
         let spent = counts[(level as usize).min(Priority::LEVELS - 1)];
         self.allowance(level, dir, config).saturating_sub(spent)
+    }
+
+    /// What one connection of `level` may send this window.
+    ///
+    /// Divided as a max-min fair share is: each connection that sent in the
+    /// last window is counted as how much of a share it had a use for, so that
+    /// the share is what is left over once those wanting less than one have had
+    /// what they want. Not equally among all that are open or sending: a
+    /// thousand connections sending a little each leave nearly all of it for
+    /// the one sending a lot.
+    ///
+    /// One the window did not hold back has shown what it wants, and is counted
+    /// as exactly that: what it moved, over the share it could have had. Those
+    /// held back have shown only that they want more than they got, so are
+    /// counted by [`Self::wait`], generously.
+    ///
+    /// Counting those not held back keeps their part free of the rest. Counted
+    /// as nothing, a download its own path held to a tenth of the link had the
+    /// next window paced as though it were not there, so whoever was paced to
+    /// the whole of it spent it, and held the narrow one back; counted then as
+    /// one held back, it took a share it could not use from the window after,
+    /// and the link ran at 1.08 and 0.81 of its budget by turns, forever. The
+    /// cost: one not held back that then stops, as a response that has ended,
+    /// is still counted for a window, which the others are paced as though it
+    /// would use. The ledger cannot tell it from one that carries on.
+    ///
+    /// Bounds one connection, not all of them, which [`Self::remaining`] does:
+    /// in the first window there is anything to divide, nobody has been counted
+    /// yet.
+    fn share(&self, level: u8, config: &Config) -> u64 {
+        let at = (level as usize).min(Priority::LEVELS - 1);
+        let ways = self.waited[at].max(WAITER);
+        let allowance = self.allowance(level, Direction::Tx, config);
+        (u128::from(allowance) * u128::from(WAITER)).div_ceil(u128::from(ways)) as u64
+    }
+
+    /// Counts `conn` among those held back this window, once, and by how much
+    /// of a share it has had a use for in this window or the last: whole for a
+    /// download, next to nothing for a game's update.
+    ///
+    /// Not by how much it is asking for now, which is one write, and no more
+    /// for a download than for an update. Counted whole, an update that found
+    /// a window spent had the next divided as if it wanted as much as the
+    /// downloads did, which left most of that one unspent, nobody held back in
+    /// it, and the one after spent early again, and so on, every other window.
+    ///
+    /// Whole from [`WHOLE_FROM`] of a share, not only from all of it: a
+    /// download held to less than its share, by whoever took the rest first,
+    /// had had a use for less, so was counted for less, so the next share was
+    /// too large, and it was held to less again, window after window. An
+    /// update is a tiny fraction of a share; a download that has been cut
+    /// short has still had a large one. Not from much less, since one held
+    /// back only at the end of a window, as a narrow path is when the others
+    /// spend it exactly, wanted little more than it had; counted as four times
+    /// that, it took a share it could not use from the window after.
+    ///
+    /// And whole whenever it was held back in the last window too, whatever it
+    /// had: a download held to next to nothing (a newcomer that found the
+    /// window spent, or one cut short twice) had had a use for next to
+    /// nothing, so was not counted, so was given a share sized for those
+    /// already there and found it taken again, and so on, until luck broke
+    /// the run. Wanting more window after window is wanting a share. An
+    /// update held back every window is counted whole too, and leaves what it
+    /// does not take; but one that more than a crumb would cover each window
+    /// is little more than a download.
+    ///
+    /// Not whole the first time, though a newcomer has no past to go by: an
+    /// update held back for the first time, as the downloads spend a window,
+    /// would have the next divided as if it wanted a share, which is the swing
+    /// this is all to avoid. A newcomer download is counted whole from its
+    /// second window held back, so downloads arriving together take a few
+    /// windows to even out among themselves; the link is full meanwhile.
+    fn wait<P: ProvideGoalkeeper>(&mut self, conn: &Conn<P>, config: &Config) {
+        let weight = match conn.held_back_in(self.epoch) {
+            Some(last) if last == self.epoch => return,
+            Some(last) if last.wrapping_add(1) == self.epoch => WAITER,
+            _ => {
+                let whole = (self.share(conn.priority().level(), config) / WHOLE_FROM).max(1);
+                let lately = conn.moved_lately(self.epoch);
+                (u128::from(lately) * u128::from(WAITER) / u128::from(whole))
+                    .min(u128::from(WAITER)) as u64
+            }
+        };
+        let at = (conn.priority().level() as usize).min(Priority::LEVELS - 1);
+        self.waiting[at] += weight;
+        self.held_tx[at] = self.held_tx[at].saturating_add(conn.moved_in(self.epoch));
     }
 
     /// Whether `level` may still move bytes in `dir` this window. Used by tests.
@@ -1240,6 +1458,154 @@ mod tests {
             flight(ration, window, Duration::ZERO),
             0,
             "no round trip sustains nothing, which the caller's floor rescues"
+        );
+    }
+
+    /// A level's ration is divided among the connections the last window held
+    /// back, each counted once, at the level that held it, and by how much of
+    /// a share it had a use for, or whole if held back two windows running.
+    #[test]
+    fn a_ration_is_shared_among_those_held_back() {
+        let gk = gk();
+        let conns: Vec<_> = (0..5)
+            .map(|n| {
+                let ip = IpAddr::from([10, 3, 0, n]);
+                let permit = gk.connection_permit(ip, "test").unwrap();
+                Conn::new((ip, 4000).into(), permit).0
+            })
+            .collect();
+        let config = config();
+        let mut ledger = ledger(&[]);
+        let level = Priority::New.level();
+        let all = ledger.allowance(level, Direction::Tx, &config);
+        assert_eq!(ledger.share(level, &config), all, "nobody to share with");
+
+        let now = crate::clock::now();
+        // Three downloads, which had a use for all of it last window, one cut
+        // short to a third of it, and a game's updates, which had a use for a
+        // thousandth.
+        let (downloads, update) = conns.split_at(4);
+        for conn in &downloads[..3] {
+            conn.set_moved(ledger.epoch - 1, all);
+        }
+        downloads[3].set_moved(ledger.epoch - 1, all / 3);
+        update[0].set_moved(ledger.epoch - 1, all / 1000);
+        for conn in conns.iter().chain(&conns) {
+            ledger.wait(conn, &config);
+        }
+        assert_eq!(ledger.share(level, &config), all, "shared too soon");
+        let now = now + config.window;
+        ledger.roll(&gk, now, &config);
+        // Three ways, two thirds (a third of all is two thirds of half), and
+        // a sliver.
+        let share = ledger.share(level, &config);
+        let ways = 3 * WAITER + WAITER * 2 / 3 + 2;
+        assert!(
+            share.abs_diff(all * WAITER / ways) <= all / 1000,
+            "{share}: not {ways} ways of {all}"
+        );
+        let better = ledger.share(level - 1, &config);
+        assert_eq!(better, ledger.allowance(level - 1, Direction::Tx, &config));
+
+        // Held back again, so whole, the updates too, whatever they have had.
+        for conn in &conns {
+            ledger.wait(conn, &config);
+        }
+        let now = now + config.window;
+        ledger.roll(&gk, now, &config);
+        assert_eq!(ledger.share(level, &config), all.div_ceil(5), "two running");
+
+        // Nobody held back since, so nobody to leave any for.
+        ledger.roll(&gk, now + config.window, &config);
+        assert_eq!(ledger.share(level, &config), all);
+    }
+
+    /// Windows that end with nobody about still count as windows: one held
+    /// back before an idle spell and again after it was not held back twice
+    /// running, so is not counted whole for it.
+    #[test]
+    fn an_idle_spell_is_not_back_to_back() {
+        let gk = gk();
+        let ip = IpAddr::from([10, 3, 2, 1]);
+        let [conn, download] = [1, 2].map(|port| {
+            let permit = gk.connection_permit(ip, "test").unwrap();
+            Conn::new((ip, port).into(), permit).0
+        });
+        let config = config();
+        let mut ledger = ledger(&[]);
+        let level = Priority::New.level();
+        let all = ledger.allowance(level, Direction::Tx, &config);
+
+        let now = crate::clock::now();
+        let before = ledger.epoch;
+        ledger.wait(&conn, &config);
+        // Five windows on, with nothing in between.
+        let now = now + config.window * 5;
+        ledger.roll(&gk, now, &config);
+        assert_eq!(ledger.epoch, before + 5, "five windows ended");
+        // Held back again, having had nothing, so counted as nothing, beside
+        // a download that has had all of it, so counted whole.
+        download.set_moved(ledger.epoch, all);
+        ledger.wait(&download, &config);
+        ledger.wait(&conn, &config);
+        ledger.roll(&gk, now + config.window, &config);
+        assert_eq!(ledger.share(level, &config), all, "counted whole");
+    }
+
+    /// What those the window did not hold back moved is left to them in the
+    /// next: those held back are counted whole, and the rest as what they had.
+    #[test]
+    fn what_those_not_held_back_moved_is_left_to_them() {
+        let gk = gk();
+        let ip = IpAddr::from([10, 3, 1, 1]);
+        let permit = gk.connection_permit(ip, "test").unwrap();
+        let wide = Conn::new((ip, 4000).into(), permit).0;
+        let config = config();
+        let mut ledger = ledger(&[]);
+        let level = Priority::New.level();
+        let at = level as usize;
+        let all = ledger.allowance(level, Direction::Tx, &config);
+
+        // Held back once, having had nothing.
+        let now = crate::clock::now();
+        ledger.wait(&wide, &config);
+        let now = now + config.window;
+        ledger.roll(&gk, now, &config);
+        // And again, having had nine tenths, while a narrow one, never held
+        // back, had the tenth left.
+        wide.set_moved(ledger.epoch, all / 10 * 9);
+        ledger.tx[at] = all;
+        ledger.wait(&wide, &config);
+        let now = now + config.window;
+        ledger.roll(&gk, now, &config);
+        let share = ledger.share(level, &config);
+        let ways = WAITER + WAITER / 10;
+        assert!(
+            share.abs_diff(all * WAITER / ways) <= all / 1000,
+            "{share}: not {ways} ways of {all}"
+        );
+
+        // Nobody about since.
+        ledger.roll(&gk, now + config.window, &config);
+        assert_eq!(ledger.share(level, &config), all);
+    }
+
+    /// A window too short to carry anything is raised to one that can, so the
+    /// level still has a ration to move bytes against.
+    #[test]
+    fn a_window_is_never_shorter_than_the_least() {
+        let gk = gk();
+        gk.set_bandwidth_window(Duration::ZERO);
+        assert_eq!(window_of(&gk), MIN_WINDOW);
+        assert!(
+            budget_per_window_of(&gk, Direction::Tx) > 0,
+            "a window of nothing"
+        );
+        gk.set_bandwidth_window(Duration::from_millis(50));
+        assert_eq!(
+            window_of(&gk),
+            Duration::from_millis(50),
+            "raised past the least"
         );
     }
 

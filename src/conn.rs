@@ -87,6 +87,17 @@ struct ConnState<P: ProvideGoalkeeper> {
     /// How many consecutive windows this connection has been throttled in, so
     /// backpressure can escalate to a kill for a peer that ignores it.
     strikes: bandwidth::Strikes,
+    /// The last bandwidth window this connection sent anything in, and how much
+    /// it has been settled for sending in it: what it has had of its share.
+    /// And how much in the window before that one, if it sent anything then.
+    ///
+    /// Written only by the one writing to the connection, as it settles.
+    tx_window: AtomicU64,
+    tx_moved: AtomicU64,
+    tx_moved_before: AtomicU64,
+    /// The last window it was held back from sending in, so that however often
+    /// it is polled it is counted once.
+    tx_held_back: AtomicU64,
     /// RAM reserved through this connection, and the level it is booked at.
     ///
     /// Booked against the connection rather than frozen into each
@@ -121,6 +132,10 @@ impl<P: ProvideGoalkeeper> Conn<P> {
                 reserved_level: Default::default(),
                 reserved_epoch: Default::default(),
                 strikes: bandwidth::Strikes::new(),
+                tx_window: AtomicU64::new(0),
+                tx_moved: AtomicU64::new(0),
+                tx_moved_before: AtomicU64::new(0),
+                tx_held_back: AtomicU64::new(0),
                 ram: AtomicU64::new(0),
                 ram_level: AtomicU8::new(Priority::New.level()),
                 _permit: permit,
@@ -135,6 +150,61 @@ impl<P: ProvideGoalkeeper> Conn<P> {
         self.0.strikes.strike(window)
     }
 
+    /// What this connection has been settled for sending in `window`, if that is
+    /// the latest it sent anything in, and nothing otherwise.
+    pub(crate) fn moved_in(&self, window: u64) -> u64 {
+        if self.0.tx_window.load(Ordering::Relaxed) == window {
+            self.0.tx_moved.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    /// The most this connection has been settled for sending in `window` or the
+    /// one before it: how much of a share it has lately had a use for.
+    pub(crate) fn moved_lately(&self, window: u64) -> u64 {
+        let last = self.0.tx_window.load(Ordering::Relaxed);
+        let moved = self.0.tx_moved.load(Ordering::Relaxed);
+        if last == window {
+            moved.max(self.0.tx_moved_before.load(Ordering::Relaxed))
+        } else if last.wrapping_add(1) == window {
+            moved
+        } else {
+            0
+        }
+    }
+
+    /// Counts `moved` as sent in `window`.
+    fn moved(&self, window: u64, moved: u64) {
+        let last = self.0.tx_window.load(Ordering::Relaxed);
+        if last != window {
+            let before = if last.wrapping_add(1) == window {
+                self.0.tx_moved.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            self.0.tx_moved_before.store(before, Ordering::Relaxed);
+            self.0.tx_moved.store(0, Ordering::Relaxed);
+            self.0.tx_window.store(window, Ordering::Relaxed);
+        }
+        let now = self.0.tx_moved.load(Ordering::Relaxed);
+        self.0.tx_moved.store(now + moved, Ordering::Relaxed);
+    }
+
+    /// As though this connection had been settled for `moved` in `window`.
+    #[cfg(test)]
+    pub(crate) fn set_moved(&self, window: u64, moved: u64) {
+        self.moved(window, moved);
+    }
+
+    /// Records that this connection was held back from sending in `window`,
+    /// returning the last window it was before, if ever: `Some(window)` if it
+    /// has been in this one already.
+    pub(crate) fn held_back_in(&self, window: u64) -> Option<u64> {
+        // Windows start from one, so nothing is never.
+        let last = self.0.tx_held_back.swap(window, Ordering::Relaxed);
+        (last != 0).then_some(last)
+    }
     /// Forgives past throttling, because this connection is within its ration.
     pub(crate) fn clear_strike(&self) {
         self.0.strikes.clear();
@@ -285,10 +355,11 @@ impl<P: ProvideGoalkeeper> Conn<P> {
         bandwidth::ration(self, dir)
     }
 
-    /// The rate the kernel should be told to hold this connection to, floored
-    /// so that being outranked slows it rather than stopping it.
+    /// The rate the kernel should be told to hold this connection to: its share
+    /// of its level's allowance, floored so that being outranked slows it rather
+    /// than stopping it.
     pub fn paced_rate(&self, dir: Direction) -> u64 {
-        bandwidth::paced_rate(self, dir)
+        bandwidth::pace_of(self, dir).rate
     }
 
     /// Reserves bytes to move in `dir`, or registers `cx` to be woken when the
@@ -304,6 +375,13 @@ impl<P: ProvideGoalkeeper> Conn<P> {
     /// `FLUSH_BYTES / read size` of them do nothing but the counters here.
     #[inline]
     pub fn record(&self, dir: Direction, bytes: u64) {
+        self.record_settling(dir, bytes);
+    }
+
+    /// As [`Self::record`], returning what the level may still move this window
+    /// if that was asked of the ledger, which is every few kilobytes.
+    #[inline]
+    fn record_settling(&self, dir: Direction, bytes: u64) -> Option<u64> {
         match dir {
             Direction::Tx => self.0.tx.fetch_add(bytes, Ordering::Relaxed),
             Direction::Rx => self.0.rx.fetch_add(bytes, Ordering::Relaxed),
@@ -316,7 +394,9 @@ impl<P: ProvideGoalkeeper> Conn<P> {
         });
         let pending = self.0.pending[index].fetch_add(bytes, Ordering::Relaxed) + bytes;
         if pending >= FLUSH_BYTES || self.0.credit[index].load(Ordering::Relaxed) == 0 {
-            self.settle(dir);
+            self.settle(dir)
+        } else {
+            None
         }
     }
 
@@ -326,13 +406,16 @@ impl<P: ProvideGoalkeeper> Conn<P> {
     /// Ending the lease matters: refunding the reservation while leaving the
     /// credit standing would let the connection write against an allowance
     /// nobody is holding for it.
-    fn settle(&self, dir: Direction) {
+    ///
+    /// Returns what the level may still move this window, unless there was
+    /// nothing to settle.
+    fn settle(&self, dir: Direction) -> Option<u64> {
         let index = dir as usize;
         let moved = self.0.pending[index].swap(0, Ordering::Relaxed);
         let bytes = self.0.reserved[index].swap(0, Ordering::Relaxed);
         self.0.credit[index].store(0, Ordering::Relaxed);
         if moved == 0 && bytes == 0 {
-            return;
+            return None;
         }
         // With a reservation outstanding, the bytes belong where it was taken
         // from. Without one, they belong at the connection's current level;
@@ -350,7 +433,12 @@ impl<P: ProvideGoalkeeper> Conn<P> {
                 epoch: 0,
             }
         };
-        bandwidth::settle_raw(self.provider(), grant, self.0.ip, dir, moved);
+        let (window, remaining) =
+            bandwidth::settle_raw(self.provider(), grant, self.0.ip, dir, moved);
+        if dir == Direction::Tx {
+            self.moved(window, moved);
+        }
+        Some(remaining)
     }
 
     /// Whether this connection should stop moving bytes in `dir` for now.
@@ -518,6 +606,12 @@ struct Applied {
     tx_budget: u64,
     /// Of [`Self::tx_budget`], what has been handed over.
     tx_written: u64,
+    /// What a connection making full use of its share of the level's ration
+    /// hands over in a window at the least, and so how much this one must have
+    /// to be counted as held back by it. Nothing once what is left of the
+    /// ration is what bounds it (see [`Self::limit_tx`]); `u64::MAX` if its
+    /// address's allowance is what limits it.
+    tx_share: u64,
     /// The last round trip read out of the kernel, and the window it was read
     /// in.
     ///
@@ -546,6 +640,36 @@ const RTT_WINDOWS: u64 = 8;
 /// window would drain it; one and a half leaves half a window of cover.
 const PACED_WINDOWS: f64 = 1.5;
 
+/// What pacing asks of a socket's kernel.
+///
+/// A [`TcpStream`] in earnest. The tests' simulation has one of its own, which
+/// sends at the rate it is given and reports what it still holds as Linux
+/// does, so that many windows of many connections take milliseconds to run.
+trait PacedSocket {
+    /// Holds the socket's egress to `bytes_per_second`, returning whether the
+    /// kernel took the job. See [`crate::tokio_net::pace`].
+    fn pace(&self, bytes_per_second: u64) -> bool;
+    /// What has been written that the kernel has yet to send. See
+    /// [`crate::tokio_net::queued`].
+    fn queued(&self) -> Option<u64>;
+    /// Turns Nagle's algorithm on or off.
+    fn set_nodelay(&self, nodelay: bool);
+}
+
+impl PacedSocket for TcpStream {
+    fn pace(&self, bytes_per_second: u64) -> bool {
+        crate::tokio_net::pace(self, bytes_per_second)
+    }
+
+    fn queued(&self) -> Option<u64> {
+        crate::tokio_net::queued(self)
+    }
+
+    fn set_nodelay(&self, nodelay: bool) {
+        crate::tokio_net::set_nodelay(self, nodelay);
+    }
+}
+
 /// What a connection holding `rate` may hand the kernel in one `window`, given
 /// that it still holds `queued` bytes from before: enough to top it up to
 /// [`PACED_WINDOWS`] windows' worth, and nothing if it is there already.
@@ -554,19 +678,34 @@ fn paced_budget(rate: u64, window: Duration, queued: u64) -> u64 {
     (target as u64).saturating_sub(queued)
 }
 
+/// How far the receive-window clamp may be from its target before it is
+/// applied again: an eighth. It bounds what a peer may have in flight, which is
+/// sized generously anyway.
+const CLAMP_LEEWAY: u64 = 8;
+
+/// How far the pacing rate may be from its target before it is applied again:
+/// a sixty-fourth.
+///
+/// Tighter than the clamp because a rate held low is link left unused, window
+/// after window, until something else moves it: at an eighth, a connection
+/// finishing among nine others raised everybody's share by a ninth, which was
+/// not enough to apply, and so the link ran at nine tenths. The rate is a share
+/// of the level's allowance, which only moves when who is waiting does, so a
+/// sixty-fourth seldom costs a syscall that an eighth would not.
+const RATE_LEEWAY: u64 = 64;
+
 impl Applied {
     /// Whether a newly computed value differs enough from the applied one to be
-    /// worth a syscall.
+    /// worth a syscall: by more than `1 / leeway` of it, either way.
     ///
-    /// An eighth either way. Small enough that the kernel is never holding a
-    /// number that misdescribes the ration, wide enough that a value wandering
-    /// by a byte or two — which is what a ration divided by a window does —
-    /// does not buy a syscall a window, forever, on every connection.
-    fn worth_applying(applied: Option<u64>, target: u64) -> bool {
+    /// Wide enough that a value wandering by a byte or two does not buy a
+    /// syscall a window, forever, on every connection; see [`CLAMP_LEEWAY`] and
+    /// [`RATE_LEEWAY`] for how wide each is.
+    fn worth_applying(applied: Option<u64>, target: u64, leeway: u64) -> bool {
         let Some(applied) = applied else {
             return true;
         };
-        applied.abs_diff(target) > applied / 8
+        applied.abs_diff(target) > applied / leeway
     }
 
     /// Readies `stream` to write, returning whether the kernel is pacing it.
@@ -591,13 +730,17 @@ impl Applied {
     /// its steady rate rather than putting it over (see
     /// `bandwidth::address_rate`). Should it go over regardless, not paced at
     /// all: leased instead, which parks it until the allowance recovers.
-    fn configure_tx<P: ProvideGoalkeeper>(&mut self, stream: &TcpStream, conn: &Conn<P>) -> bool {
+    fn configure_tx<P: ProvideGoalkeeper, S: PacedSocket>(
+        &mut self,
+        stream: &S,
+        conn: &Conn<P>,
+    ) -> bool {
         let index = Direction::Tx as usize;
         let epoch = bandwidth::epoch_of(conn.provider());
         if self.epoch[index] != Some(epoch) {
             self.epoch[index] = Some(epoch);
-            let window = bandwidth::window_of(conn.provider());
-            let fair = bandwidth::paced_rate_in(conn, Direction::Tx, window);
+            let pace = bandwidth::pace_of(conn, Direction::Tx);
+            let (window, fair) = (pace.window, pace.rate);
             let address = bandwidth::address_rate(conn, Direction::Tx, window, epoch);
             let nodelay = if address.is_some_and(|address| address.rate == 0) {
                 // Leased instead, and as held back as a connection gets, so
@@ -616,33 +759,120 @@ impl Applied {
                 let overrunning = address.is_some_and(|address| {
                     self.rate.is_some_and(|applied| applied > address.ceiling)
                 });
-                self.kernel[index] = if overrunning || Self::worth_applying(self.rate, rate) {
-                    let set = crate::tokio_net::pace(stream, rate);
-                    if set {
-                        self.rate = Some(rate);
-                    }
-                    set
-                } else {
-                    true
-                };
+                self.kernel[index] =
+                    if overrunning || Self::worth_applying(self.rate, rate, RATE_LEEWAY) {
+                        let set = stream.pace(rate);
+                        if set {
+                            self.rate = Some(rate);
+                        }
+                        set
+                    } else {
+                        true
+                    };
                 rate > bandwidth::MIN_PACED_RATE
             };
             if self.nodelay != Some(nodelay) {
-                crate::tokio_net::set_nodelay(stream, nodelay);
+                stream.set_nodelay(nodelay);
                 self.nodelay = Some(nodelay);
             }
             self.tx_written = 0;
             self.tx_budget = match self.rate {
-                // A window of nothing revisits the rate on every write, so
-                // there is no per-window amount to hold a write to.
-                Some(rate) if !window.is_zero() => {
-                    let queued = crate::tokio_net::queued(stream).unwrap_or(0);
+                Some(rate) => {
+                    let queued = stream.queued().unwrap_or(0);
                     paced_budget(rate, window, queued)
                 }
-                _ => u64::MAX,
+                None => u64::MAX,
             };
+            // Half, since the kernel may have been holding some of it.
+            let share = (fair as f64 * window.as_secs_f64() / 2.0) as u64;
+            self.tx_share = if address.is_some_and(|address| address.rate < fair) {
+                u64::MAX
+            } else {
+                share
+            };
+            // The rate is what it may have of the window; this is what there is.
+            self.limit_tx(pace.remaining);
+            // But never nothing, at first: being outranked, or merely late in a
+            // busy window, slows a connection rather than stopping it.
+            let crumb = (bandwidth::MIN_PACED_RATE as f64 * window.as_secs_f64()) as u64;
+            if self.tx_budget < crumb && pace.remaining < crumb {
+                self.tx_budget = crumb;
+            }
         }
         self.kernel[index]
+    }
+
+    /// Holds the rest of this window's budget to `remaining`, what the level may
+    /// still move in it. The rate alone bounds each connection but not how many
+    /// of them there are.
+    ///
+    /// Whenever that is what bounds it, it is the level's ration holding this
+    /// connection back, so if it parks it is counted among those waiting on it,
+    /// however little it got. Not only once the ration has run out entirely: one
+    /// cut short with a little left went uncounted, so the next window was
+    /// divided among too few, and whoever was polled last as it opened found it
+    /// spent, window after window.
+    fn limit_tx(&mut self, remaining: u64) {
+        let limit = self.tx_written.saturating_add(remaining);
+        if limit < self.tx_budget {
+            self.tx_budget = limit;
+            self.tx_share = 0;
+        }
+    }
+
+    /// One write through `stream`, rationed: held to this window's budget if the
+    /// kernel paces it, leased otherwise. `write` hands over at most the bytes
+    /// it is given; `empty` is whether there is nothing to hand over, which
+    /// never parks, whatever the budget.
+    ///
+    /// What [`ConnIo`] does for every write, plain or vectored, and what a
+    /// simulation in the tests drives against a socket of its own.
+    fn poll_tx<P: ProvideGoalkeeper, S: PacedSocket>(
+        &mut self,
+        mut stream: Pin<&mut S>,
+        conn: &Conn<P>,
+        cx: &mut Context<'_>,
+        empty: bool,
+        write: impl FnOnce(Pin<&mut S>, &mut Context<'_>, usize) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if self.configure_tx(&*stream.as_mut(), conn) {
+            if empty {
+                return write(stream, cx, usize::MAX);
+            }
+            // Paced by the kernel, so not leased, but held to its budget each
+            // window.
+            let Some(allowed) = self.paced_allowance(conn, cx) else {
+                return Poll::Pending;
+            };
+            let polled = write(stream, cx, allowed);
+            if let Poll::Ready(Ok(written)) = &polled {
+                self.wrote(conn, *written);
+            }
+            return polled;
+        }
+
+        // Parking a write leaves the data buffered above rather than dropping
+        // it, and the waker fires when the ration refills.
+        if conn.throttled(Direction::Tx, cx) {
+            return Poll::Pending;
+        }
+
+        // A short write, which `AsyncWrite` permits and every caller handles.
+        // See [`Conn::credit`].
+        let allowed = conn.credit(Direction::Tx).max(1) as usize;
+        let polled = write(stream, cx, allowed);
+        if let Poll::Ready(Ok(written)) = &polled {
+            conn.record(Direction::Tx, *written as u64);
+        }
+        polled
+    }
+
+    /// Counts `written` against this window's budget, and against the ledger.
+    fn wrote<P: ProvideGoalkeeper>(&mut self, conn: &Conn<P>, written: usize) {
+        self.tx_written += written as u64;
+        if let Some(remaining) = conn.record_settling(Direction::Tx, written as u64) {
+            self.limit_tx(remaining);
+        }
     }
 
     /// How much a kernel-paced write may hand the kernel now, or `None` if this
@@ -671,7 +901,8 @@ impl Applied {
             return Some(usize::try_from(left).unwrap_or(usize::MAX));
         }
         let epoch = self.epoch[Direction::Tx as usize]?;
-        if !bandwidth::park_past(conn, epoch, cx) {
+        let held_back = self.tx_written >= self.tx_share;
+        if !bandwidth::park_past(conn, epoch, held_back, cx) {
             // Rolled since this connection was rated: rated again, and given
             // a new budget, on the next poll.
             cx.waker().wake_by_ref();
@@ -807,8 +1038,11 @@ impl<P: ProvideGoalkeeper> AsyncRead for ConnIo<P> {
                     let room = crate::resource::memory::window_ceiling(this.conn);
                     let clamp = crate::resource::memory::quantise(flight.min(room))
                         .clamp(MIN_CLAMP, MAX_CLAMP) as u32;
-                    if Applied::worth_applying(this.applied.clamp.map(u64::from), u64::from(clamp))
-                    {
+                    if Applied::worth_applying(
+                        this.applied.clamp.map(u64::from),
+                        u64::from(clamp),
+                        CLAMP_LEEWAY,
+                    ) {
                         let set = crate::tokio_net::clamp_receive_window(&this.stream, clamp);
                         // Only a clamp the kernel took is one it is holding, so
                         // only that is remembered — a refusal must not read as
@@ -858,42 +1092,13 @@ impl<P: ProvideGoalkeeper> AsyncWrite for ConnIo<P> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.project();
-
-        if this.applied.configure_tx(&this.stream, this.conn) {
-            // Nothing to hand over, so nothing to hold back: an empty write
-            // never parks, whatever the budget.
-            if buf.is_empty() {
-                return this.stream.poll_write(cx, buf);
-            }
-            // Paced by the kernel, so not leased, but held to its budget each
-            // window.
-            let Some(allowed) = this.applied.paced_allowance(this.conn, cx) else {
-                return Poll::Pending;
-            };
-            let polled = this.stream.poll_write(cx, &buf[..buf.len().min(allowed)]);
-            if let Poll::Ready(Ok(written)) = &polled {
-                this.applied.tx_written += *written as u64;
-                this.conn.record(Direction::Tx, *written as u64);
-            }
-            return polled;
-        }
-
-        // Parking a write leaves the data buffered above rather than dropping
-        // it, and the waker fires when the ration refills.
-        if this.conn.throttled(Direction::Tx, cx) {
-            return Poll::Pending;
-        }
-
-        // A short write, which `AsyncWrite` permits and every caller handles.
-        // See [`Conn::credit`].
-        let allowed = this.conn.credit(Direction::Tx).max(1) as usize;
-        let buf = &buf[..buf.len().min(allowed)];
-
-        let polled = this.stream.poll_write(cx, buf);
-        if let Poll::Ready(Ok(written)) = &polled {
-            this.conn.record(Direction::Tx, *written as u64);
-        }
-        polled
+        this.applied.poll_tx(
+            this.stream,
+            this.conn,
+            cx,
+            buf.is_empty(),
+            |stream, cx, allowed| stream.poll_write(cx, &buf[..buf.len().min(allowed)]),
+        )
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -910,38 +1115,15 @@ impl<P: ProvideGoalkeeper> AsyncWrite for ConnIo<P> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.project();
-
         // The same as `poll_write`, and not merely for symmetry: TLS writes
         // every record through here, so a connection under `tokio-rustls` would
         // otherwise never be paced, never have its Nagle setting follow its
         // rate, and be parked and truncated even with the kernel pacing it.
-        if this.applied.configure_tx(&this.stream, this.conn) {
-            // As in `poll_write`: nothing to hand over, so never parked.
-            if bufs.iter().all(|slice| slice.is_empty()) {
-                return this.stream.poll_write_vectored(cx, bufs);
-            }
-            let Some(allowed) = this.applied.paced_allowance(this.conn, cx) else {
-                return Poll::Pending;
-            };
-            let polled = poll_write_vectored_within(this.stream, cx, bufs, allowed);
-            if let Poll::Ready(Ok(written)) = &polled {
-                this.applied.tx_written += *written as u64;
-                this.conn.record(Direction::Tx, *written as u64);
-            }
-            return polled;
-        }
-
-        if this.conn.throttled(Direction::Tx, cx) {
-            return Poll::Pending;
-        }
-
-        // What the lease covers.
-        let allowed = this.conn.credit(Direction::Tx).max(1) as usize;
-        let polled = poll_write_vectored_within(this.stream, cx, bufs, allowed);
-        if let Poll::Ready(Ok(written)) = &polled {
-            this.conn.record(Direction::Tx, *written as u64);
-        }
-        polled
+        let empty = bufs.iter().all(|slice| slice.is_empty());
+        this.applied
+            .poll_tx(this.stream, this.conn, cx, empty, |stream, cx, allowed| {
+                poll_write_vectored_within(stream, cx, bufs, allowed)
+            })
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -1096,10 +1278,14 @@ impl<S: AsyncWrite, P: ProvideGoalkeeper> AsyncWrite for Throttled<S, P> {
 }
 
 #[cfg(test)]
+mod sim;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ArcGoalkeeper, OwnedGoalkeeper};
     use std::net::Ipv6Addr;
+    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A connection on an instance of its own.
@@ -1415,35 +1601,44 @@ mod tests {
     /// nothing is competing with, none of them change.
     #[test]
     fn an_unchanged_socket_option_is_not_applied_again() {
-        // The first number applied is always worth applying: nothing is held.
+        for leeway in [CLAMP_LEEWAY, RATE_LEEWAY] {
+            // The first number applied is always worth applying: nothing is held.
+            assert!(
+                Applied::worth_applying(None, 64 * 1024, leeway),
+                "the first value must reach the kernel"
+            );
+            // The steady state: recomputed, identical, already held.
+            assert!(
+                !Applied::worth_applying(Some(64 * 1024), 64 * 1024, leeway),
+                "an unchanged value bought a syscall"
+            );
+            // Drift of the kind a ration divided by a window produces.
+            assert!(
+                !Applied::worth_applying(Some(64 * 1024), 64 * 1024 + 96, leeway),
+                "a few bytes of drift bought a syscall"
+            );
+            // A real move, in either direction.
+            assert!(
+                Applied::worth_applying(Some(64 * 1024), 32 * 1024, leeway),
+                "halving should reach the kernel"
+            );
+            assert!(
+                Applied::worth_applying(Some(64 * 1024), 128 * 1024, leeway),
+                "doubling should reach the kernel"
+            );
+            // Zero applied is not "close to" anything: a connection released
+            // from its ration has to be told.
+            assert!(
+                Applied::worth_applying(Some(0), 1, leeway),
+                "a value must reach a socket holding zero"
+            );
+        }
+        // One of ten waiting finishing raises the others' shares by a ninth,
+        // which a rate must follow, or the link runs at nine tenths.
+        let tenth = 100_000;
         assert!(
-            Applied::worth_applying(None, 64 * 1024),
-            "the first value must reach the kernel"
-        );
-        // The steady state: recomputed, identical, already held.
-        assert!(
-            !Applied::worth_applying(Some(64 * 1024), 64 * 1024),
-            "an unchanged value bought a syscall"
-        );
-        // Drift of the kind a ration divided by a window produces.
-        assert!(
-            !Applied::worth_applying(Some(64 * 1024), 64 * 1024 + 96),
-            "a few bytes of drift bought a syscall"
-        );
-        // A real move, in either direction.
-        assert!(
-            Applied::worth_applying(Some(64 * 1024), 32 * 1024),
-            "halving should reach the kernel"
-        );
-        assert!(
-            Applied::worth_applying(Some(64 * 1024), 128 * 1024),
-            "doubling should reach the kernel"
-        );
-        // Zero applied is not "close to" anything: a connection released from
-        // its ration has to be told.
-        assert!(
-            Applied::worth_applying(Some(0), 1),
-            "a value must reach a socket holding zero"
+            Applied::worth_applying(Some(tenth), 1_000_000 / 9, RATE_LEEWAY),
+            "a share raised by a ninth stayed where it was"
         );
     }
 
@@ -1512,9 +1707,8 @@ mod tests {
         // a real burst, but low enough that the budget fits the send buffer.
         gk.set_bandwidth_window(std::time::Duration::from_millis(20));
         gk.set_bandwidth_limits(10_000_000, 10_000_000);
-        // The peer never reads. What the kernel has sent is acknowledged and
-        // leaves the queue, but what it has yet to send stays counted, which is
-        // what a budget fills.
+        // The peer never reads. What the kernel has sent leaves the queue, but
+        // what it has yet to send stays counted, which is what a budget fills.
         let (_client, server) = socket_pair().await;
         let mut io = ConnIo::new(server, conn, killed);
         io.stream.writable().await.unwrap();
@@ -1544,25 +1738,178 @@ mod tests {
             }
         }
 
-        // Much of it is still in the kernel: the rest went out at the rate.
+        // Some of it is still in the kernel: the rest went out, the first few
+        // segments of it at once, which on loopback are 64KB each.
         let held = crate::tokio_net::queued(&io.stream).expect("queued");
-        assert!(held >= steady / 2, "{held} held of {steady} written");
+        assert!(held > 0, "nothing held of {steady} written");
 
         // The next window, as the executor would roll it. The limiter's view of
         // the burst moves the rate between windows, so the budget is checked
         // against the rate it was given and what the kernel held at the time.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        bandwidth::tick_of(&gk);
         let held_now = crate::tokio_net::queued(&io.stream).expect("queued");
-        io.applied.epoch[tx] = None;
         assert!(Pin::new(&mut io).poll_write(&mut cx, b"").is_ready());
         let next_rate = io.applied.rate.expect("paced");
         let next = io.applied.tx_budget;
         // What the kernel is short of, at the new rate. Within the drain since
         // the read; a budget that ignored what was held would be the whole
         // window's worth instead, which is far more.
-        let expected = paced_budget(next_rate, std::time::Duration::from_millis(20), held_now);
+        let expected = paced_budget(next_rate, std::time::Duration::from_millis(20), held_now)
+            .min(io.conn.ration(Direction::Tx));
         assert!(
             next.abs_diff(expected) <= 16 * 1024,
             "budget {next} at rate {next_rate} with {held_now} held, expected {expected}"
         );
+    }
+
+    /// A connection that wrote in a window others had spent is at full speed
+    /// in the next.
+    ///
+    /// Told to crawl for the window, it stayed at a crawl long after: the
+    /// kernel raises a socket's rate to a higher limit only once something is
+    /// next acknowledged, and until then spaces whatever it sends, here 64KB
+    /// at once, by the old one. Five seconds of it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_spent_window_does_not_slow_the_next() {
+        let (gk, conn, killed) = conn();
+        // More than is sent, so that only the level's ration is in question.
+        gk.set_address_bandwidth_limits(100_000_000, 100_000_000);
+        let (mut client, server) = socket_pair().await;
+        let mut io = ConnIo::new(server, conn.clone(), killed);
+        let driven = gk.handle();
+        driven
+            .run_until(async {
+                // Past its first ten segments, which the kernel does not pace.
+                let (written, read) = tokio::join!(io.write_all(&[0; 2_000_000]), async {
+                    client.read_exact(&mut vec![0; 2_000_000]).await
+                });
+                written.unwrap();
+                read.unwrap();
+
+                // A window it has not been rated in.
+                let epoch = gk.bandwidth_epoch();
+                while gk.bandwidth_epoch() == epoch {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let spent = gk.budget_per_window(Direction::Tx);
+                let (level, other) = (conn.priority().level(), IpAddr::from([10, 1, 0, 2]));
+                bandwidth::record_raw(&gk, level, other, Direction::Tx, spent);
+                let epoch = gk.bandwidth_epoch();
+                io.write_all(&[0; 1_000]).await.unwrap();
+                assert_eq!(gk.bandwidth_epoch(), epoch, "was not slowed to nothing");
+
+                let start = Instant::now();
+                let (written, read) = tokio::join!(io.write_all(&[0; 1_000_000]), async {
+                    let mut got = vec![0; 1_001_000];
+                    client.read_exact(&mut got).await
+                });
+                written.unwrap();
+                read.unwrap();
+                let took = start.elapsed();
+                assert!(took < Duration::from_millis(500), "{took:?}");
+            })
+            .await;
+    }
+
+    /// The ration is all of them's, not each one's: however many write at once,
+    /// what they hand the kernel comes to no more than a window of it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn many_paced_connections_share_one_ration() {
+        let gk = OwnedGoalkeeper::new();
+        // Long enough that this is all in the one.
+        gk.set_bandwidth_window(Duration::from_secs(10));
+        gk.set_bandwidth_limits(400_000, 400_000);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (mut clients, mut total) = (Vec::new(), 0);
+        for n in 0..20 {
+            let ip = IpAddr::from([10, 2, 0, n]);
+            let permit = gk.connection_permit(ip, "test").unwrap();
+            let (conn, killed) = Conn::new(SocketAddr::new(ip, 4000), permit);
+            let (client, server) = socket_pair().await;
+            let mut io = ConnIo::new(server, conn, killed);
+            io.stream.writable().await.unwrap();
+            while let Poll::Ready(written) = Pin::new(&mut io).poll_write(&mut cx, &[0; 16_000]) {
+                total += written.unwrap();
+            }
+            assert!(io.applied.kernel[Direction::Tx as usize], "not paced");
+            clients.push((client, io));
+        }
+        // And the crumb each is allowed regardless, 12KB/s over this window.
+        let most = 4_000_000 + 20 * 120_000;
+        assert!((3_900_000..=most).contains(&total), "{total}");
+    }
+
+    /// Whoever is parked is woken as each window ends, with nobody else about
+    /// and however the executor's own windows fall among the ledger's.
+    #[tokio::test]
+    async fn every_window_wakes_whoever_is_parked() {
+        let (gk, conn, _killed) = conn();
+        gk.set_bandwidth_window(Duration::from_millis(20));
+        let driven = gk.handle();
+        let woken = async {
+            let start = Instant::now();
+            for _ in 0..20 {
+                let epoch = gk.bandwidth_epoch();
+                std::future::poll_fn(|cx| {
+                    if gk.bandwidth_epoch() != epoch
+                        || !bandwidth::park_past(&conn, epoch, false, cx)
+                    {
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending
+                })
+                .await;
+            }
+            start.elapsed()
+        };
+        let took = driven.run_until(woken).await;
+        assert!(
+            took < Duration::from_millis(1_000),
+            "20 windows took {took:?}"
+        );
+    }
+
+    /// Shortening the window while something is parked on the long one wakes
+    /// it as the short one ends, not the long one.
+    #[tokio::test]
+    async fn a_shortened_window_wakes_whoever_is_parked_on_time() {
+        let (gk, conn, _killed) = conn();
+        gk.set_bandwidth_window(Duration::from_secs(10));
+        let driven = gk.handle();
+        let woken = async {
+            // Into the long window, with the heartbeat armed for its end.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let start = Instant::now();
+            // A task of its own, polled only when woken. Not the root, which
+            // is polled every turn, and rolls the ledger each time it parks.
+            let parked = gk.spawn(Priority::Main, async move {
+                let gk = conn.provider().clone();
+                let epoch = bandwidth::epoch_of(&gk);
+                let mut shortened = false;
+                std::future::poll_fn(|cx| {
+                    if bandwidth::epoch_of(&gk) != epoch
+                        || !bandwidth::park_past(&conn, epoch, false, cx)
+                    {
+                        return Poll::Ready(());
+                    }
+                    // From another thread, as a configuration change would come.
+                    if !std::mem::replace(&mut shortened, true) {
+                        let gk = gk.clone();
+                        std::thread::spawn(move || {
+                            gk.set_bandwidth_window(Duration::from_millis(20));
+                        });
+                    }
+                    Poll::Pending
+                })
+                .await;
+            });
+            parked.await;
+            start.elapsed()
+        };
+        let took = driven.run_until(woken).await;
+        assert!(took < Duration::from_secs(1), "woken after {took:?}");
     }
 }

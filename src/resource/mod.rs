@@ -385,7 +385,7 @@ pub(crate) fn set_config(gk: &Goalkeeper, f: impl FnOnce(&mut Config)) {
 
 /// Replaces one axis of what the application knows, and re-decides.
 pub(crate) fn set_user_axis(gk: &Goalkeeper, f: impl FnOnce(&mut Pressure)) {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| {
         f(&mut state.user);
         state.settle(now);
@@ -394,7 +394,7 @@ pub(crate) fn set_user_axis(gk: &Goalkeeper, f: impl FnOnce(&mut Pressure)) {
 
 /// See [`crate::ProvideGoalkeeper::internal_pressure`].
 pub(crate) fn internal_pressure(gk: &Goalkeeper) -> Pressure {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| state.fresh_internal(now))
 }
 
@@ -405,13 +405,13 @@ pub(crate) fn user_pressure(gk: &Goalkeeper) -> Pressure {
 
 /// See [`crate::ProvideGoalkeeper::pressure`].
 pub(crate) fn pressure(gk: &Goalkeeper) -> Pressure {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| state.combined(now))
 }
 
 /// See [`crate::ProvideGoalkeeper::strained`].
 pub(crate) fn strained_of(gk: &Goalkeeper) -> bool {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| {
         state.settle(now);
         state.strained()
@@ -420,7 +420,7 @@ pub(crate) fn strained_of(gk: &Goalkeeper) -> bool {
 
 /// The same over CPU and memory alone. See [`Pressure::worst_compute`].
 pub(crate) fn compute_strained_of(gk: &Goalkeeper) -> bool {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| {
         state.settle(now);
         state.compute_strained()
@@ -434,7 +434,7 @@ pub(crate) fn compute_strained_of(gk: &Goalkeeper) -> bool {
 /// one call, since the probe skips the windows it missed rather than catching
 /// up, and so one step of evidence at most; see [`Config::lateness_step`].
 pub(crate) fn record_cpu_sample_of(gk: &Goalkeeper, late: Duration, window: Duration) {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| {
         state.internal.cpu = state.accumulate_lateness(late, window);
         state.settle(now);
@@ -449,7 +449,7 @@ pub(crate) fn record_cpu_sample_of(gk: &Goalkeeper, late: Duration, window: Dura
 /// Tightens four times faster than it relaxes: being too small is slow, and
 /// being too large is the failure the pool exists to prevent.
 pub(crate) fn glide(gk: &Goalkeeper) {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| {
         // How far each compute axis has come toward its own `enter`, worst
         // first. Per axis rather than one threshold, since CPU and memory strain
@@ -493,7 +493,7 @@ pub(crate) fn set_glide_step(gk: &Goalkeeper, step: f32) {
 /// accumulated as evidence; this is a direct reading of a stock, and averaging
 /// it would only delay the response.
 pub(crate) fn record_memory_of(gk: &Goalkeeper, fullness: f32) {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| {
         state.internal.ram = fullness;
         state.settle(now);
@@ -504,7 +504,7 @@ pub(crate) fn record_memory_of(gk: &Goalkeeper, fullness: f32) {
 ///
 /// Called once per window by the bandwidth ledger, as it rolls.
 pub(crate) fn record_network_sample_of(gk: &Goalkeeper, spent: f32) {
-    let now = Instant::now();
+    let now = crate::clock::now();
     with_of(gk, |state| {
         let mut network = state.internal.network;
         state.smooth(&mut network, spent);

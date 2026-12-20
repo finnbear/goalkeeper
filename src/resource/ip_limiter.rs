@@ -335,9 +335,7 @@ impl Pacers {
 /// at it together overrun the steady rate (past forty at the defaults), and
 /// put the source over, which leases them instead.
 fn burst_rate(steady: u64, headroom: u64, share: f32, window: Duration, windows: f64) -> u64 {
-    // A window of nothing revisits the rate on every write; a millisecond is
-    // as good as nothing and does not divide by zero.
-    let window = window.max(Duration::from_millis(1)).as_secs_f64();
+    let window = window.as_secs_f64();
     let rate = steady as f64 + headroom as f64 / (windows * window);
     ((rate * f64::from(share)) as u64).max(MIN_PACED_RATE)
 }
@@ -555,7 +553,7 @@ impl Default for Addresses {
             banks: IpMap::default(),
             borrowed: 0,
             pools: Default::default(),
-            next_prune: Instant::now(),
+            next_prune: crate::clock::now(),
             warning_limiter: RateLimiterState::default(),
             total_connections: 0,
             permits: 0,
@@ -873,7 +871,7 @@ impl Addresses {
     pub(crate) fn entry(&mut self, source: IpAddr) -> &mut Usage {
         self.usage
             .entry(source)
-            .or_insert_with(|| Usage::new(Instant::now()))
+            .or_insert_with(|| Usage::new(crate::clock::now()))
     }
 
     /// Whether `ip`, in `pools`, may open another connection, and the
@@ -890,7 +888,7 @@ impl Addresses {
         pools: &Pools,
     ) -> Option<Grant> {
         self.permits = self.permits.saturating_add(1);
-        let now = Instant::now();
+        let now = crate::clock::now();
         let config = self.config;
         let source = self.source(ip);
 

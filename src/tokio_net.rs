@@ -125,13 +125,15 @@ pub fn round_trip(stream: &TcpStream) -> Option<Duration> {
     }
 }
 
-/// Bytes written to this connection that the peer has not yet acknowledged,
-/// whether the kernel has sent them or not: what the kernel is still holding.
+/// Bytes written to this connection that the kernel has yet to send.
+///
+/// Not those it has sent and the peer has yet to acknowledge: they are no
+/// backlog, only the length of the path, and counting them would hold a peer a
+/// few windows away to a fraction of its rate however much the link had spare.
 ///
 /// A paced connection tops the kernel up to its budget rather than adding to
-/// what it holds, so reads this once per window. `SIOCOUTQ`, which `libc`
-/// names `TIOCOUTQ` (the same request on Linux), is a single
-/// `ioctl`, with nothing copied out of the socket.
+/// what it holds, so reads this once per window. `SIOCOUTQNSD` is a single `ioctl`,
+/// with nothing copied out of the socket.
 ///
 /// [`None`] on any platform but Linux, or if the read fails. A caller with no
 /// count should assume nothing is queued.
@@ -146,10 +148,14 @@ pub fn queued(stream: &TcpStream) -> Option<u64> {
         let mut bytes: libc::c_int = 0;
         // SAFETY: a valid fd, and a destination for the `int` this request
         // writes, which is what the kernel expects of it.
+        //
+        // The request is converted to whatever this libc's `ioctl` takes:
+        // glibc's is unsigned long, musl's and Android's int, and `libc`
+        // declares the constant as the former.
         let read = unsafe {
             libc::ioctl(
                 stream.as_raw_fd(),
-                libc::TIOCOUTQ,
+                libc::SIOCOUTQNSD as libc::Ioctl,
                 std::ptr::from_mut(&mut bytes),
             )
         };

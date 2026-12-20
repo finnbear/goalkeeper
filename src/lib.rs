@@ -61,6 +61,7 @@
 
 #[cfg(all(feature = "web_transport", target_os = "linux"))]
 pub(crate) mod batched_udp;
+pub(crate) mod clock;
 pub mod conn;
 pub mod executor;
 #[cfg(feature = "http")]
@@ -181,7 +182,7 @@ impl Goalkeeper {
             handshakes: Default::default(),
             controller: Default::default(),
             pressure: Default::default(),
-            bandwidth_epoch: Default::default(),
+            bandwidth_epoch: AtomicU64::new(crate::resource::bandwidth::FIRST_EPOCH),
         }
     }
 }
@@ -280,7 +281,7 @@ impl Goalkeeper {
     /// Records `bytes` moved by `ip` in `dir`, updating whether it is over its
     /// allowance that way.
     pub fn record_address_bandwidth(&self, ip: IpAddr, dir: Direction, bytes: Units) {
-        let now = Instant::now();
+        let now = crate::clock::now();
         self.limiter
             .with(|limiter| limiter.record_bandwidth(ip, dir, bytes, now));
     }
@@ -289,7 +290,7 @@ impl Goalkeeper {
     /// what it spent has been paid back at the steady rate that it is back
     /// within its burst, whether or not anything has moved since.
     pub fn address_over_bandwidth(&self, ip: IpAddr, dir: Direction) -> bool {
-        let now = Instant::now();
+        let now = crate::clock::now();
         self.limiter
             .with(|limiter| limiter.over_bandwidth(ip, dir, now))
     }
@@ -297,7 +298,7 @@ impl Goalkeeper {
     /// Rate limits some custom, expensive action per source. `true` means
     /// block it.
     pub fn should_limit_custom(&self, ip: IpAddr, usage: Units) -> bool {
-        let now = Instant::now();
+        let now = crate::clock::now();
         self.limiter
             .with(|limiter| limiter.should_limit_custom(ip, usage, now))
     }
@@ -946,9 +947,15 @@ impl Goalkeeper {
     /// Shorter reacts faster and parks for less time; longer tolerates burstier
     /// traffic.
     ///
+    /// At least [`MIN_WINDOW`](crate::resource::bandwidth::MIN_WINDOW): anything
+    /// shorter is raised to it. A window carries `limit * window`
+    /// bytes, so one of nothing would carry nothing at all.
+    ///
     /// Default: `100ms`
     pub fn set_bandwidth_window(&self, window: Duration) {
+        let window = window.max(crate::resource::bandwidth::MIN_WINDOW);
         crate::resource::bandwidth::set_config(self, |config| config.window = window);
+        self.executor.bandwidth_window_changed();
     }
 
     // --------------------------------------------------------------- memory

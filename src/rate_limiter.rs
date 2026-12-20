@@ -62,13 +62,13 @@ impl RateLimiterState {
     /// Returns `true` if the action exceeds the rate limit defined by the props and should be prevented.
     #[inline(always)]
     pub fn should_limit_rate(&mut self, props: &RateLimiterProps) -> bool {
-        self.should_limit_rate_with_now_and_usage(props, Instant::now(), 1)
+        self.should_limit_rate_with_now_and_usage(props, crate::clock::now(), 1)
     }
 
     /// Returns `true` if the `usage` actions exceed the rate limit defined by the props and should be prevented.
     #[inline(always)]
     pub fn should_limit_rate_with_usage(&mut self, props: &RateLimiterProps, usage: Units) -> bool {
-        self.should_limit_rate_with_now_and_usage(props, Instant::now(), usage)
+        self.should_limit_rate_with_now_and_usage(props, crate::clock::now(), usage)
     }
 
     /// Like [`Self::should_limit_rate`] but more efficient if you already know the current time.
@@ -220,7 +220,7 @@ impl RateLimiterState {
 impl Default for RateLimiterState {
     fn default() -> Self {
         Self {
-            until: Instant::now(),
+            until: crate::clock::now(),
         }
     }
 }

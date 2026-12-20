@@ -372,6 +372,10 @@ struct Shared {
     /// Whether `turn_hooks` holds anything, so a turn with none costs a load
     /// rather than a lock.
     has_turn_hooks: AtomicBool,
+    /// Whether the bandwidth ledger's windows have changed length since the
+    /// heartbeat was armed, which then points at the end of one that may no
+    /// longer be when the window ends. See [`Executor::bandwidth_window_changed`].
+    window_changed: AtomicBool,
     /// Whether this executor can ever close, and what closing it takes.
     mode: Mode,
 }
@@ -469,6 +473,7 @@ impl Executor {
             turning: AtomicBool::new(false),
             turn_hooks: Mutex::new(Vec::new()),
             has_turn_hooks: AtomicBool::new(false),
+            window_changed: AtomicBool::new(false),
             mode,
         }))
     }
@@ -608,6 +613,15 @@ impl Executor {
         let mut batch: Vec<(Job, bool)> = Vec::with_capacity(BATCH);
         let mut probe = std::pin::pin!(tokio::time::sleep_until(due.into()));
         let mut alarm = Alarm::new();
+        // The bandwidth ledger's heartbeat. Without it, a process whose
+        // connections are all parked on their ration has nothing left to roll
+        // the window that would release them. A timer of its own, for when the
+        // window ends, rather than the probe above: that one is not aligned
+        // with the ledger's windows, so it came just before the end of one
+        // about as often as just after, and each time it did, nobody was woken
+        // until the next and a window's bytes went unspent.
+        let mut refill_at = crate::resource::bandwidth::tick_of(gk);
+        let mut refill = std::pin::pin!(tokio::time::sleep_until(refill_at.into()));
 
         poll_fn(|cx| {
             // Before anything that might register a timer, so one registered
@@ -630,10 +644,6 @@ impl Executor {
                     now.saturating_duration_since(due),
                     window,
                 );
-                // The bandwidth ledger's heartbeat. Without it, a process whose
-                // connections are all parked on their ration has nothing left
-                // to roll the window that would release them.
-                crate::resource::bandwidth::tick_of(gk);
                 // The memory controller, on its own slower cadence, reporting
                 // whether it ran so the RAM axis is only re-reported when the
                 // reading is new.
@@ -656,6 +666,20 @@ impl Executor {
                 // catch up, which would count one stall many times over.
                 due = (due + window).max(now);
                 probe.as_mut().reset(due.into());
+            }
+
+            // Re-armed from the ledger, earlier or later as it now ends.
+            if shared.window_changed.swap(false, Ordering::SeqCst) {
+                refill_at = crate::resource::bandwidth::tick_of(gk);
+                refill.as_mut().reset(refill_at.into());
+            }
+            while refill.as_mut().poll(cx).is_ready() {
+                // Always later than the last, whatever clock the runtime keeps:
+                // one running ahead of `std`'s would otherwise fire at an end
+                // the ledger has yet to reach, and be handed the same one back.
+                refill_at = crate::resource::bandwidth::tick_of(gk)
+                    .max(refill_at + Duration::from_millis(1));
+                refill.as_mut().reset(refill_at.into());
             }
 
             // Timers that fell due between turns. Whatever they wake is queued
@@ -800,6 +824,22 @@ impl Executor {
             Poll::Pending
         })
         .await
+    }
+
+    /// Re-arms the bandwidth ledger's heartbeat on the next turn, waking the
+    /// executor for it.
+    ///
+    /// The heartbeat is otherwise only re-armed when it fires, so after the
+    /// window was shortened from ten seconds to twenty milliseconds, whatever
+    /// was parked on its ration waited out the ten.
+    pub(crate) fn bandwidth_window_changed(&self) {
+        self.0.window_changed.store(true, Ordering::SeqCst);
+        // Taken, as a wake does: a turn records it afresh before it reads the
+        // flag, and whoever took it last has a turn coming that will.
+        let waker = self.0.inner.lock().unwrap().waker.take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     /// Reads [`Tasks`].
